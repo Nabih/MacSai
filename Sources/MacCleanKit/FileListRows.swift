@@ -17,6 +17,23 @@ public enum SelectionState: Sendable, Equatable {
     case none, mixed, all
 }
 
+/// Selected files of one category that the current filter hides. They are
+/// counted from the full scan, not the visible rows, so the header can warn
+/// that a bulk Clean would also take something the query scrolled away.
+public struct HiddenSelection: Equatable, Sendable {
+    public static let none = HiddenSelection(count: 0, size: 0)
+
+    public let count: Int
+    public let size: UInt64
+
+    public init(count: Int, size: UInt64) {
+        self.count = count
+        self.size = size
+    }
+
+    public var isEmpty: Bool { count <= 0 }
+}
+
 /// Display model for a category header row.
 public struct FileListHeader: Equatable, Sendable {
     public let category: ScanCategory
@@ -25,6 +42,9 @@ public struct FileListHeader: Equatable, Sendable {
     public let selectedSize: UInt64
     public let selectedCount: Int
     public let isExpanded: Bool
+    /// Selected files of this category the active filter hides. Zero whenever
+    /// every selected row is on screen, so an empty value means "nothing hidden".
+    public let hiddenSelection: HiddenSelection
 
     public init(
         category: ScanCategory,
@@ -32,7 +52,8 @@ public struct FileListHeader: Equatable, Sendable {
         fileCount: Int,
         selectedSize: UInt64,
         selectedCount: Int,
-        isExpanded: Bool
+        isExpanded: Bool,
+        hiddenSelection: HiddenSelection = .none
     ) {
         self.category = category
         self.totalSize = totalSize
@@ -40,6 +61,7 @@ public struct FileListHeader: Equatable, Sendable {
         self.selectedSize = selectedSize
         self.selectedCount = selectedCount
         self.isExpanded = isExpanded
+        self.hiddenSelection = hiddenSelection
     }
 
     /// Tri-state for the header checkbox: none / mixed / all selected.
@@ -60,11 +82,15 @@ public enum FileListRows {
     /// render (e.g. each selection toggle), so it must stay O(items) with only
     /// cheap set lookups — the expensive path→bundle-id work is done once,
     /// outside this hot path.
+    /// `hiddenSelection` carries, per category, the selected files the caller's
+    /// filter removed from `results` (see `HiddenSelection`). It defaults to
+    /// empty, which is also the unfiltered case: nothing is hidden.
     public static func flatten(
         results: [ScanResult],
         isExpanded: (ScanCategory) -> Bool,
         selectedItems: Set<URL>,
-        appRunningURLs: Set<URL> = []
+        appRunningURLs: Set<URL> = [],
+        hiddenSelection: [ScanCategory: HiddenSelection] = [:]
     ) -> [FileListRow] {
         var rows: [FileListRow] = []
         rows.reserveCapacity(results.reduce(results.count) { $0 + $1.items.count })
@@ -84,7 +110,8 @@ public enum FileListRows {
                 fileCount: result.fileCount,
                 selectedSize: selectedSize,
                 selectedCount: selectedCount,
-                isExpanded: expanded
+                isExpanded: expanded,
+                hiddenSelection: hiddenSelection[result.category] ?? .none
             )))
 
             if expanded {

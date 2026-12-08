@@ -10,16 +10,23 @@ func fileListResultsSignature(sort: FileListSort, results: [ScanResult]) -> Stri
         .joined(separator: ",")
 }
 
-/// Scan-results list: a sort control over an AppKit-backed table.
+/// Scan-results list: a filter + sort control over an AppKit-backed table.
 ///
 /// The table is `NSTableView` (see `FileTableView`) because SwiftUI's `List`
 /// re-diffs every row on each view update, which froze the UI once scans
-/// produced tens of thousands of items. Sorting runs off the main thread into
-/// `displayResults`; the render path never sorts.
+/// produced tens of thousands of items. Filtering and sorting run off the main
+/// thread into `displayResults`; the render path never filters or sorts.
 public struct FileListView: View {
     let results: [ScanResult]
     let showsBulkSelection: Bool
     @Binding var selectedItems: Set<URL>
+    /// Shows the search field. Callers that delete only what is checked can
+    /// leave it off: a filtered-out row would look selected-but-invisible.
+    let showsFilter: Bool
+    /// The query to apply to `displayResults`, kept across a rescan so the
+    /// fresh results are filtered again. The parsed `FileListFilter` itself is
+    /// built inside the `.task` below: nothing on the render path filters.
+    @State private var filterText = ""
     @State private var expansion = FileListExpansion()
     @State private var sort: FileListSort = .default
     /// Bundle ids of apps running right now, so item rows can show an "App open"
@@ -28,8 +35,9 @@ public struct FileListView: View {
     /// Item URLs whose owning app is running. Precomputed off the render path
     /// (the path→bundle-id work is expensive) so selection toggles stay snappy.
     @State private var appRunningURLs: Set<URL> = []
-    /// Results with each category's items already sorted, computed off-main
-    /// in the `.task` below. Seeded unsorted so content shows immediately.
+    /// Results with each category's items already filtered and sorted, computed
+    /// off-main in the `.task` below. Seeded unsorted so content shows
+    /// immediately.
     @State private var displayResults: [ScanResult]
     /// Memoized flattened rows. Rebuilt only when `rowsKey` changes, NOT on
     /// every body evaluation: ContentView keeps this view alive and re-renders
@@ -38,9 +46,15 @@ public struct FileListView: View {
     /// switching away from a finished junk scan and back.
     @State private var rows: [FileListRow] = []
 
-    public init(results: [ScanResult], selectedItems: Binding<Set<URL>>, showsBulkSelection: Bool = false) {
+    public init(
+        results: [ScanResult],
+        selectedItems: Binding<Set<URL>>,
+        showsBulkSelection: Bool = false,
+        showsFilter: Bool = false
+    ) {
         self.results = results
         self.showsBulkSelection = showsBulkSelection
+        self.showsFilter = showsFilter
         self._selectedItems = selectedItems
         self._displayResults = State(initialValue: results)
     }
@@ -49,12 +63,16 @@ public struct FileListView: View {
         VStack(spacing: 0) {
             sortBar
 
-            FileTableView(
-                rows: rows,
-                onToggleItem: { toggle($0) },
-                onToggleAll: { toggleAll($0) },
-                onToggleExpand: { expansion.toggle($0) }
-            )
+            if showsFilter && typedFilter.isActive && matchedItems.isEmpty {
+                noMatchesView
+            } else {
+                FileTableView(
+                    rows: rows,
+                    onToggleItem: { toggle($0) },
+                    onToggleAll: { toggleAll($0) },
+                    onToggleExpand: { expansion.toggle($0) }
+                )
+            }
         }
         .onAppear {
             runningBundleIDs = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
@@ -68,7 +86,8 @@ public struct FileListView: View {
                 results: displayResults,
                 isExpanded: { expansion.isExpanded($0) },
                 selectedItems: selectedItems,
-                appRunningURLs: appRunningURLs
+                appRunningURLs: appRunningURLs,
+                hiddenSelection: hiddenSelection
             )
         }
         .onChange(of: selectedItems) { _, _ in
@@ -76,7 +95,8 @@ public struct FileListView: View {
                 results: displayResults,
                 isExpanded: { expansion.isExpanded($0) },
                 selectedItems: selectedItems,
-                appRunningURLs: appRunningURLs
+                appRunningURLs: appRunningURLs,
+                hiddenSelection: hiddenSelection
             )
         }
         // Recompute "app open" URLs only when the results or running apps change,
@@ -88,16 +108,18 @@ public struct FileListView: View {
                 AppCacheOwnership.runningOwnedURLs(in: snapshot, runningBundleIDs: running)
             }.value
         }
-        // Re-sort off the main thread whenever the sort or the result set
-        // changes. Keyed on a cheap per-category generation signature so
-        // same-count rescans refresh without re-running on selection toggles.
-        .task(id: sortSignature) {
+        // Filter and re-sort off the main thread whenever the query, the sort or
+        // the result set changes. Keyed on a cheap per-category generation
+        // signature so same-count rescans refresh without re-processing on
+        // selection toggles.
+        .task(id: querySignature) {
             let snapshot = results
             let order = sort
-            let sorted = await Task.detached(priority: .userInitiated) {
-                order.sorted(snapshot)
+            let query = FileListFilter(text: filterText)
+            let processed = await Task.detached(priority: .userInitiated) {
+                order.sorted(query.filtered(snapshot))
             }.value
-            displayResults = sorted
+            displayResults = processed
         }
     }
 
@@ -109,7 +131,13 @@ public struct FileListView: View {
         fileListResultsSignature(sort: sort, results: results)
     }
 
-    /// Use the asynchronously sorted results here, not the incoming results.
+    /// The typed query plus the scan generation: a rescan starts a fresh task
+    /// that re-applies the current query to the new items.
+    private var querySignature: String {
+        filterText + "//" + sortSignature
+    }
+
+    /// Use the asynchronously processed results here, not the incoming results.
     /// This guarantees the row rebuild happens after `displayResults` receives
     /// the new scan generation.
     private var displayedResultsSignature: String {
@@ -122,24 +150,110 @@ public struct FileListView: View {
         "\(displayedResultsSignature)|exp:\(expansion.signature)|run:\(appRunningURLs.count)"
     }
 
-    /// Compact sort control above the list. Defaults to largest-first; lets the
-    /// user flip to smallest-first or name order.
+    private var allItems: [FileItem] {
+        results.flatMap(\.items)
+    }
+
+    private var matchedItems: [FileItem] {
+        displayResults.flatMap(\.items)
+    }
+
+    /// The typed query, parsed for display (readout, empty state). The filtered
+    /// rows themselves come from the `.task`; this only describes them.
+    private var typedFilter: FileListFilter {
+        FileListFilter(text: filterText)
+    }
+
+    /// Compact filter + sort control above the list. Defaults to largest-first;
+    /// lets the user flip to smallest-first or name order.
     private var sortBar: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
                 if showsBulkSelection { selectionControls }
                 Spacer(minLength: 8)
+                if showsFilter && !allItems.isEmpty { filterField }
                 sortControl
             }
             VStack(alignment: .leading, spacing: 8) {
                 if showsBulkSelection { selectionControls }
-                HStack { Spacer(); sortControl }
+                HStack(spacing: 12) {
+                    Spacer(minLength: 0)
+                    if showsFilter && !allItems.isEmpty { filterField }
+                    sortControl
+                }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
 
+    /// Matches names, paths and types (see `FileListFilter`). The count next to
+    /// the field compares against the unfiltered total, so "3 / 812" reads as
+    /// "your query kept 3 of the 812 files".
+    private var filterField: some View {
+        FileListFilterBar(
+            theme: .files,
+            text: $filterText,
+            matchCount: typedFilter.isActive ? matchedItems.count : nil,
+            totalCount: allItems.count
+        )
+        .frame(minWidth: 180, idealWidth: 260, maxWidth: 340)
+    }
+
+    /// The results a bulk tick covers: only the rows the query keeps when one
+    /// is active, so ticking a category can never queue a file the filter
+    /// hides. Computed from `results` rather than `displayResults` because the
+    /// latter lags a frame behind typing, and a stale unfiltered list here is
+    /// exactly what used to select everything.
+    private var selectableResults: [ScanResult] {
+        typedFilter.isActive ? typedFilter.filtered(results) : results
+    }
+
+    /// Selected files per category that the query keeps off screen. They stay
+    /// queued for cleaning even though they cannot be seen, so each category
+    /// header reports its own count and size (see `HiddenSelection`).
+    private var hiddenSelection: [ScanCategory: HiddenSelection] {
+        let visibleURLs = Set(displayResults.flatMap { $0.items.map(\.url) })
+        guard visibleURLs.count < results.reduce(0, { $0 + $1.items.count }) else { return [:] }
+        var hidden: [ScanCategory: HiddenSelection] = [:]
+        for result in results {
+            var count = 0
+            var size: UInt64 = 0
+            for item in result.items
+            where selectedItems.contains(item.url) && !visibleURLs.contains(item.url) {
+                count += 1
+                size += item.size
+            }
+            if count > 0 { hidden[result.category] = HiddenSelection(count: count, size: size) }
+        }
+        return hidden
+    }
+
+    /// Shown instead of the table when the query keeps nothing. The field stays
+    /// above it (in `sortBar`) so the user can see and fix the query.
+    private var noMatchesView: some View {
+        VStack(spacing: 10) {
+            Spacer()
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 34))
+                .foregroundStyle(.primary.opacity(0.5))
+            Text(L10n.tr("没有与 \(typedFilter.text) 匹配的文件", "No files match \(typedFilter.text)"))
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.primary)
+            Text(L10n.tr("试试其他类型（例如 .mp4、.png、video）或其他名称。", "Try another type (e.g. .mp4, .png, video) or another name."))
+                .font(.system(size: 12))
+                .foregroundStyle(.primary.opacity(0.6))
+                .multilineTextAlignment(.center)
+            Button(L10n.tr("清除筛选", "Clear filter")) {
+                filterText = ""
+            }
+            .buttonStyle(.bordered)
+            .tint(.primary)
+            .controlSize(.regular)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
     private var selectionControls: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
@@ -218,7 +332,11 @@ public struct FileListView: View {
 
     /// Explicit category selection keeps review-only items available. Possible
     /// threats can only be cleared here; adding one requires its own checkbox.
+    /// While a query is active this covers only the rows it shows: the same
+    /// checkbox selects the filtered set, never the hidden one.
     private func toggleAll(_ category: ScanCategory) {
-        selectedItems = CleanupSelectionPolicy.togglingCategory(category, in: results, selection: selectedItems)
+        selectedItems = CleanupSelectionPolicy.togglingCategory(
+            category, in: selectableResults, selection: selectedItems
+        )
     }
 }

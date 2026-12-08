@@ -1,7 +1,7 @@
 import SwiftUI
 import MacCleanKit
 
-struct LargeOldFilesView: View {
+struct FactoryLegacyView: View {
     @Environment(AppState.self) private var appState
     @State private var results: [ScanResult] = []
     @State private var selectedItems: Set<URL> = []

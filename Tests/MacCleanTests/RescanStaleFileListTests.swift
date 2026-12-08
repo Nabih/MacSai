@@ -43,7 +43,10 @@ final class RescanStaleFileListTests: XCTestCase {
 
     func testAffectedModulesClearResultsAndSelectionAtScanStart() throws {
         let paths = [
-            "Files/LargeOldFilesView.swift",
+            // Local fork: Large & Old Files is now FactoryView (with the old
+            // screen kept as FactoryLegacyView).
+            "Files/FactoryView.swift",
+            "Files/FactoryLegacyView.swift",
             "Protection/PrivacyView.swift",
             "Protection/MalwareView.swift",
             "Cleanup/TrashBinsView.swift",

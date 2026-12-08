@@ -230,7 +230,10 @@ struct ContentView: View {
         case .spaceLens:
             SpaceLensView()
         case .largeOldFiles:
-            LargeOldFilesView()
+            switch FactoryPageStyle.current {
+            case .factory: FactoryView()
+            case .defaultLegacy: FactoryLegacyView()
+            }
         case .duplicates:
             DuplicatesView()
         case .shredder:

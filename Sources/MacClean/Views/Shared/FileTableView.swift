@@ -319,7 +319,23 @@ private final class HeaderCellView: NSTableCellView {
         safetyButton.toolTip = "\(safety.label)\n\(header.category.safetyRationale)"
         safetyButton.setAccessibilityLabel(safety.label)
         safetyButton.setAccessibilityHelp(header.category.safetyRationale)
+        let hidden = header.hiddenSelection
         count.stringValue = L10n.tr("已选择 \(header.selectedCount)/\(header.fileCount)", "\(header.selectedCount)/\(header.fileCount) selected", "Выбрано \(header.selectedCount) из \(header.fileCount)")
+            + (hidden.isEmpty ? "" : L10n.tr(
+                " · 已隐藏 \(hidden.count)",
+                " · \(hidden.count) hidden",
+                " · скрыто \(hidden.count)"
+            ))
+        // Selected rows the filter keeps off screen are still queued for
+        // cleaning, so the header says so instead of counting only what is
+        // visible and letting a bulk Clean remove unseen files.
+        count.textColor = hidden.isEmpty ? .tertiaryLabelColor : .systemOrange
+        count.toolTip = hidden.isEmpty ? nil : L10n.tr(
+            "筛选隐藏了 \(hidden.count) 个已选文件（\(FileSizeFormatter.format(hidden.size))）。清理前请清除筛选并确认。",
+            "The filter hides \(hidden.count) selected file\(hidden.count == 1 ? "" : "s") (\(FileSizeFormatter.format(hidden.size))). Clear the filter to review them before cleaning.",
+            "Фильтр скрывает выбранные файлы: \(hidden.count) (\(FileSizeFormatter.format(hidden.size))). Снимите фильтр, чтобы проверить их перед очисткой."
+        )
+        count.setAccessibilityHelp(count.toolTip)
         size.attributedStringValue = Self.sizeText(
             selected: header.selectedSize, total: header.totalSize
         )

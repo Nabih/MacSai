@@ -89,4 +89,90 @@ final class LargeOldFilesSplitterTests: XCTestCase {
             [.oldFiles]
         )
     }
+
+    // Local fork: the view can tick Home and Downloads off and add its own
+    // folders, so the target list is now built from options instead of being
+    // fixed. These cases pin down what a scan covers.
+    func testTargetsCoverHomeAndDownloadsByDefault() {
+        let targets = LargeOldFilesModule.targets(minSize: 1)
+        XCTAssertEqual(
+            targets.map { $0.path.path(percentEncoded: false) },
+            [
+                MCConstants.home.path(percentEncoded: false),
+                MCConstants.downloads.path(percentEncoded: false),
+            ]
+        )
+        XCTAssertTrue(targets.allSatisfy(\.recursive))
+        XCTAssertTrue(targets.allSatisfy { $0.minAge == nil })
+    }
+
+    func testTargetsRespectTheScopeToggles() {
+        let downloadsOnly = LargeOldFilesModule.targets(
+            minSize: 1, includeHome: false, includeDownloads: true
+        )
+        XCTAssertEqual(downloadsOnly.count, 1)
+        XCTAssertEqual(downloadsOnly[0].path, MCConstants.downloads)
+
+        XCTAssertTrue(LargeOldFilesModule.targets(minSize: 1, includeHome: false, includeDownloads: false).isEmpty)
+    }
+
+    func testTargetsAppendUserPickedFoldersWithNoExclusions() {
+        let picked = URL(filePath: "/Volumes/Backup/Photos")
+        let targets = LargeOldFilesModule.targets(
+            minSize: 5,
+            additionalRoots: [picked],
+            includeHome: false,
+            includeDownloads: false
+        )
+        XCTAssertEqual(targets.count, 1)
+        XCTAssertEqual(targets[0].path, picked)
+        XCTAssertTrue(targets[0].recursive)
+        XCTAssertNil(targets[0].maxDepth)
+        XCTAssertEqual(targets[0].excludePatterns, [])
+        XCTAssertEqual(targets[0].minSize, 5)
+    }
+
+    /// Regression: the walk is size-only. A target that carried the "old" age
+    /// filter dropped every recently modified file before it could be listed as
+    /// large, which shrank a home scan from hundreds of GB to a few files.
+    func testTargetsNeverCarryTheOldThresholdIntoTheWalk() {
+        let targets = LargeOldFilesModule.targets(
+            minSize: 10 * 1024 * 1024,
+            additionalRoots: [URL(filePath: "/Volumes/Backup/Photos")]
+        )
+        XCTAssertFalse(targets.isEmpty)
+        XCTAssertTrue(
+            targets.allSatisfy { $0.minAge == nil },
+            "Age classifies results; filtering the walk by it hides recent large files"
+        )
+    }
+
+    func testRecentLargeFileSurvivesASixMonthOldThreshold() {
+        let now = Date()
+        let recent = now.addingTimeInterval(-2 * 24 * 3600)
+        let items = [makeFile("model.safetensors", size: 4 * 1024 * 1024 * 1024, mod: recent)]
+
+        let split = LargeOldFilesModule.splitLargeAndOld(
+            items: items,
+            minSize: 10 * 1024 * 1024,
+            oldThreshold: 6 * 30 * 24 * 3600,
+            now: now
+        )
+
+        XCTAssertEqual(split.large.map(\.name), ["model.safetensors"])
+        XCTAssertTrue(split.old.isEmpty)
+    }
+
+    func testFolderSummaryCountsFilesOnly() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let nested = dir.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(repeating: 0, count: 1_000).write(to: dir.appendingPathComponent("a.bin"))
+        try Data(repeating: 0, count: 500).write(to: nested.appendingPathComponent("b.bin"))
+
+        let summary = LargeOldFilesModule.folderSummary(at: dir)
+        XCTAssertEqual(summary.fileCount, 2)
+        XCTAssertEqual(summary.totalSize, 1_500)
+    }
 }

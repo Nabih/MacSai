@@ -89,6 +89,29 @@ final class FileListRowsTests: XCTestCase {
         XCTAssertEqual(rowB.name, "b"); XCTAssertTrue(selectedB)
     }
 
+    func testHeaderCarriesHiddenSelectionWithoutChangingVisibleCounts() {
+        let visible = item("visible", size: 100)
+        let result = ScanResult(category: .userCaches, items: [visible])
+        let hidden = HiddenSelection(count: 3, size: 900)
+        let rows = FileListRows.flatten(
+            results: [result], isExpanded: { _ in true }, selectedItems: [visible.url],
+            hiddenSelection: [.userCaches: hidden]
+        )
+        guard case .header(let header) = rows[0] else { return XCTFail() }
+        XCTAssertEqual(header.hiddenSelection, hidden)
+        XCTAssertEqual(header.fileCount, 1, "the header still counts only the visible rows")
+        XCTAssertEqual(header.selection, .all, "hidden rows must not make the visible box read mixed")
+    }
+
+    func testHeaderHiddenSelectionIsEmptyUnlessProvided() {
+        let result = ScanResult(category: .userCaches, items: [item("a")])
+        let rows = FileListRows.flatten(
+            results: [result], isExpanded: { _ in false }, selectedItems: []
+        )
+        guard case .header(let header) = rows[0] else { return XCTFail() }
+        XCTAssertTrue(header.hiddenSelection.isEmpty)
+    }
+
     func testEmptyCategoryHeaderSelectionIsNone() {
         let result = ScanResult(category: .userCaches, items: [])
         let rows = FileListRows.flatten(
